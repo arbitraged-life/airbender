@@ -99,6 +99,36 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(api.call_args.args[1], "PATCH")
         self.assertIn("/comments/2", api.call_args.args[0])
 
+    def test_duplicate_bot_comments_across_pages_refuse_all_writes(self):
+        body = sync.MARKER + "\nstatus"
+        human = {"user": {"login": "someone", "type": "User"}, "body": body}
+        bot = {"id": 2, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body}
+        pages = [[human] * 99 + [bot], [dict(bot, id=3)]]
+        with patch.object(sync, "api", side_effect=pages) as api:
+            with self.assertRaisesRegex(RuntimeError, "Multiple bot status comments"):
+                sync.upsert_comment("owner/fork", 4, body + " changed")
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual([call.args for call in api.call_args_list], [
+            ("repos/owner/fork/issues/4/comments?per_page=100&page=1",),
+            ("repos/owner/fork/issues/4/comments?per_page=100&page=2",),
+        ])
+
+    def test_comment_scan_accepts_partial_last_page_but_refuses_full_limit(self):
+        body = sync.MARKER + "\nstatus"
+        human = {"user": {"login": "someone", "type": "User"}, "body": body}
+        bot = {"id": 2, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body}
+        full_page = [human] * 100
+        with patch.object(sync, "api", side_effect=[full_page] * 9 + [[bot], {}]) as api:
+            sync.upsert_comment("owner/fork", 4, body + " changed")
+        self.assertEqual(api.call_count, 11)
+        self.assertEqual(api.call_args_list[9].args, ("repos/owner/fork/issues/4/comments?per_page=100&page=10",))
+        self.assertEqual(api.call_args.args, ("repos/owner/fork/issues/comments/2", "PATCH", {"body": body + " changed"}))
+        with patch.object(sync, "api", return_value=[human] * 99 + [bot]) as api:
+            with self.assertRaisesRegex(RuntimeError, "Comment scan limit reached"):
+                sync.upsert_comment("owner/fork", 4, body + " changed")
+        self.assertEqual(api.call_count, 10)
+        self.assertTrue(all(len(call.args) == 1 for call in api.call_args_list))
+
     def test_proposal_closed_during_validation_is_not_notified(self):
         repo = "owner/fork"
         report = {"repo": repo, "upstream_repo": "owner/source", "target": "custom", "stage": "ready",
@@ -112,6 +142,58 @@ class SyncTests(unittest.TestCase):
         with patch.dict(os.environ, env), patch.object(sync, "api", return_value=closed), patch.object(sync, "upsert_comment") as writer:
             sync.publish()
             writer.assert_not_called()
+
+    def test_target_moved_during_validation_is_rejected_before_comment(self):
+        self.git("checkout", "-q", "target")
+        Path("target-update").write_text("new target\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "target advanced during validation")
+        moved_base = self.git("rev-parse", "HEAD")
+        repo = "owner/fork"
+        report = {"repo": repo, "upstream_repo": "owner/source", "target": "target", "stage": "ready",
+                  "result": "existing", "pr": 8, "base": self.base, "proposal": self.upstream,
+                  "branch": "upstream-sync/reconciled"}
+        needs = {"propose": {"outputs": {"report": json.dumps(report)}}, "validate": {"result": "success"}}
+        env = dict(NEEDS_JSON=json.dumps(needs), GH_REPO=repo, TARGET_BRANCH="target",
+                   UPSTREAM_REPO="owner/source", GITHUB_STEP_SUMMARY="summary")
+        current = {"state": "open", "base": {"ref": "target", "sha": moved_base, "repo": {"full_name": repo}},
+                   "head": {"ref": report["branch"], "sha": self.upstream, "repo": {"full_name": repo}}}
+        with patch.dict(os.environ, env), patch.object(sync, "api", return_value=current) as api, patch.object(sync, "upsert_comment") as writer:
+            with self.assertRaisesRegex(RuntimeError, "Target changed during validation"):
+                sync.publish()
+            writer.assert_not_called()
+        api.assert_called_once_with("repos/owner/fork/pulls/8")
+
+    def test_publishing_failed_or_cancelled_validation_does_not_claim_success(self):
+        repo = "owner/fork"
+        report = {"repo": repo, "upstream_repo": "owner/source", "target": "target", "stage": "ready",
+                  "result": "existing", "pr": 8, "base": self.base, "proposal": self.upstream,
+                  "branch": "upstream-sync/reconciled"}
+        current = {"state": "open", "base": {"ref": "target", "sha": self.base, "repo": {"full_name": repo}},
+                   "head": {"ref": report["branch"], "sha": self.upstream, "repo": {"full_name": repo}}}
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                validation = {"result": result, "outputs": {"stage": "raw @someone secret", "error": "raw diagnostic secret"}}
+                needs = {"propose": {"outputs": {"report": json.dumps(report)}}, "validate": validation}
+                encoded = json.dumps(needs)
+                env = dict(NEEDS_JSON=encoded, GH_REPO=repo, TARGET_BRANCH="target",
+                           UPSTREAM_REPO="owner/source", GITHUB_STEP_SUMMARY="summary")
+                with patch.dict(os.environ, env), patch.object(sync, "api", side_effect=[current, [], {}]) as api:
+                    sync.publish()
+                    self.assertEqual(os.environ["NEEDS_JSON"], encoded)
+                endpoint, method, payload = api.call_args.args
+                self.assertEqual((endpoint, method), ("repos/owner/fork/issues/8/comments", "POST"))
+                body = payload["body"]
+                stage = "language validation" if result == "failure" else "validation " + result
+                self.assertIn(f"First failed stage: **{stage}**", body)
+                self.assertIn("The failed job remains failed", body)
+                self.assertNotIn("Validation passed", body)
+                self.assertNotIn("raw", body)
+                self.assertEqual([call.args[0] for call in api.call_args_list], [
+                    "repos/owner/fork/pulls/8",
+                    "repos/owner/fork/issues/8/comments?per_page=100&page=1",
+                    "repos/owner/fork/issues/8/comments",
+                ])
 
     def trial(self, open_pr=None, refusal=None, create_refusal=False):
         self.git("remote", "add", "origin", ".")
