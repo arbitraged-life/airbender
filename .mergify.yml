@@ -1,0 +1,15 @@
+# Report readiness only. Upstream syncs and dependency updates stay manually merged.
+merge_protections_settings:
+  reporting_method: check-runs
+  post_comment: false
+
+merge_protections:
+  - name: fork review readiness
+    if:
+      - or:
+          - base = main
+          - base = fix/canonical-readonly-pr-delivery
+    success_conditions:
+      - -draft
+      - -conflict
+      - "#changes-requested-reviews-by = 0"
