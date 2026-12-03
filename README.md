@@ -268,6 +268,10 @@ checks `mturilin/airbender`'s `main` daily at 07:37 UTC and proposes updates to
 to check sooner. The workflow lives on the fork's default `main`; that branch hosts
 automation, not the maintained plugin.
 
+[Renovate](renovate.json) proposes dependency updates to `fix/canonical-readonly-pr-delivery`.
+[Mergify](.mergify.yml) reports drafts, conflicts, and outstanding change requests
+on PRs into that branch or `main`. Neither bot approves or merges those PRs.
+
 Only one same-fork sync PR stays open at a time. Its actual immutable head may
 be a manually reconciled merge, not raw upstream `main`; it is never force-pushed.
 Close a proposal to decline that revision, or reopen it to reconsider. A later
