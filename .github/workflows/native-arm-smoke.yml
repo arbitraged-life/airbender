@@ -1,0 +1,118 @@
+# Read-only native release smoke; no publication, credentials or live trackers.
+name: Native ARM bend smoke
+
+on:
+  pull_request:
+    branches: [main, fix/canonical-readonly-pr-delivery]
+    paths:
+      - 'bend/**'
+      - '.github/**'
+      - '**/go.mod'
+      - '**/go.sum'
+      - '**/go.work*'
+      - 'install-bend.sh'
+      - 'package*.json'
+      - 'scripts/**'
+      - '**/Makefile'
+      - 'Makefile'
+      - 'justfile'
+      - 'Justfile'
+      - '.goreleaser*'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source branch or commit (defaults to the maintained implementation, not main)'
+        type: string
+        required: true
+        default: fix/canonical-readonly-pr-delivery
+  workflow_call:
+    inputs:
+      source_ref:
+        description: 'Full reviewed base commit SHA for a sync proposal'
+        type: string
+        required: true
+      merge_ref:
+        description: 'Optional full upstream commit SHA to trial-merge into source_ref'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-arm-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native-smoke:
+    name: Native ${{ matrix.target }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            target: linux/arm64
+          - runner: macos-15
+            target: darwin/arm64
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      # On scheduled reuse, helpers come from the control-plane workflow commit,
+      # not an old maintained base that may predate the smoke helper.
+      - name: Check out smoke control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: control
+          persist-credentials: false
+      - name: Validate reusable commit inputs
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          MERGE_REF: ${{ inputs.merge_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          source = os.environ['SOURCE_REF']
+          merge = os.environ['MERGE_REF']
+          if merge or os.environ['EVENT_NAME'] not in ('pull_request', 'workflow_dispatch'):
+              if not re.fullmatch(r'[0-9a-fA-F]{40}', source):
+                  raise SystemExit('Reusable source_ref must be a full commit SHA')
+          if merge and not re.fullmatch(r'[0-9a-fA-F]{40}', merge):
+              raise SystemExit('Reusable merge_ref must be a full commit SHA')
+          PY
+      - name: Check out source under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          path: trial
+          persist-credentials: false
+      - name: Trial-merge upstream proposal without updating any branch
+        if: inputs.merge_ref != ''
+        working-directory: trial
+        env:
+          MERGE_REF: ${{ inputs.merge_ref }}
+        run: |
+          git fetch --no-tags --unshallow origin
+          git fetch --no-tags origin "$MERGE_REF"
+          git -c user.name='Native ARM validation' -c user.email='validation@example.invalid' \
+            merge --no-commit --no-ff "$MERGE_REF"
+      - name: Set up pinned native Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          # Exact patch; the module requires Go 1.24. No automatic toolchain download.
+          go-version: '1.24.13'
+          cache: false
+      - name: Check immutability and architecture guards
+        run: python3 -B -m unittest discover -s control/.github/scripts -p test_native_arm_smoke.py
+      - name: Execute native release binary against disposable tracker
+        env:
+          SMOKE_TARGET: ${{ matrix.target }}
+          SMOKE_RUNNER: ${{ matrix.runner }}
+        run: |
+          python3 control/.github/scripts/native-arm-smoke.py \
+            --source trial --target "$SMOKE_TARGET" --runner "$SMOKE_RUNNER"
