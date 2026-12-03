@@ -143,6 +143,22 @@ class SyncTests(unittest.TestCase):
             sync.publish()
             writer.assert_not_called()
 
+    def test_stale_pr_base_metadata_does_not_block_current_target_result(self):
+        repo = "owner/fork"
+        report = {"repo": repo, "upstream_repo": "owner/source", "target": "target", "stage": "ready",
+                  "result": "existing", "pr": 8, "base": self.base, "proposal": self.upstream,
+                  "branch": "upstream-sync/reconciled"}
+        needs = {"propose": {"outputs": {"report": json.dumps(report)}}, "validate": {"result": "success"}}
+        env = dict(NEEDS_JSON=json.dumps(needs), GH_REPO=repo, TARGET_BRANCH="target",
+                   UPSTREAM_REPO="owner/source", GITHUB_STEP_SUMMARY="summary")
+        current = {"state": "open", "base": {"ref": "target", "sha": self.upstream, "repo": {"full_name": repo}},
+                   "head": {"ref": report["branch"], "sha": self.upstream, "repo": {"full_name": repo}}}
+        with patch.dict(os.environ, env), patch.object(sync, "api", side_effect=[current, {"object": {"sha": self.base}}, [], {}]) as api:
+            sync.publish()
+        endpoint, method, payload = api.call_args.args
+        self.assertEqual((endpoint, method), ("repos/owner/fork/issues/8/comments", "POST"))
+        self.assertIn("Validation passed", payload["body"])
+
     def test_target_moved_during_validation_is_rejected_before_comment(self):
         self.git("checkout", "-q", "target")
         Path("target-update").write_text("new target\n")
@@ -156,13 +172,12 @@ class SyncTests(unittest.TestCase):
         needs = {"propose": {"outputs": {"report": json.dumps(report)}}, "validate": {"result": "success"}}
         env = dict(NEEDS_JSON=json.dumps(needs), GH_REPO=repo, TARGET_BRANCH="target",
                    UPSTREAM_REPO="owner/source", GITHUB_STEP_SUMMARY="summary")
-        current = {"state": "open", "base": {"ref": "target", "sha": moved_base, "repo": {"full_name": repo}},
+        current = {"state": "open", "base": {"ref": "target", "sha": self.base, "repo": {"full_name": repo}},
                    "head": {"ref": report["branch"], "sha": self.upstream, "repo": {"full_name": repo}}}
-        with patch.dict(os.environ, env), patch.object(sync, "api", return_value=current) as api, patch.object(sync, "upsert_comment") as writer:
+        with patch.dict(os.environ, env), patch.object(sync, "api", side_effect=[current, {"object": {"sha": moved_base}}]), patch.object(sync, "upsert_comment") as writer:
             with self.assertRaisesRegex(RuntimeError, "Target changed during validation"):
                 sync.publish()
             writer.assert_not_called()
-        api.assert_called_once_with("repos/owner/fork/pulls/8")
 
     def test_publishing_failed_or_cancelled_validation_does_not_claim_success(self):
         repo = "owner/fork"
@@ -178,7 +193,7 @@ class SyncTests(unittest.TestCase):
                 encoded = json.dumps(needs)
                 env = dict(NEEDS_JSON=encoded, GH_REPO=repo, TARGET_BRANCH="target",
                            UPSTREAM_REPO="owner/source", GITHUB_STEP_SUMMARY="summary")
-                with patch.dict(os.environ, env), patch.object(sync, "api", side_effect=[current, [], {}]) as api:
+                with patch.dict(os.environ, env), patch.object(sync, "api", side_effect=[current, {"object": {"sha": self.base}}, [], {}]) as api:
                     sync.publish()
                     self.assertEqual(os.environ["NEEDS_JSON"], encoded)
                 endpoint, method, payload = api.call_args.args
@@ -189,11 +204,6 @@ class SyncTests(unittest.TestCase):
                 self.assertIn("The failed job remains failed", body)
                 self.assertNotIn("Validation passed", body)
                 self.assertNotIn("raw", body)
-                self.assertEqual([call.args[0] for call in api.call_args_list], [
-                    "repos/owner/fork/pulls/8",
-                    "repos/owner/fork/issues/8/comments?per_page=100&page=1",
-                    "repos/owner/fork/issues/8/comments",
-                ])
 
     def trial(self, open_pr=None, refusal=None, create_refusal=False):
         self.git("remote", "add", "origin", ".")

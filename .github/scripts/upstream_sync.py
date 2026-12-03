@@ -284,10 +284,12 @@ def publish():
         if p["state"] != "open":
             print("The proposal closed during validation; no comment was written.")
             return
-        if p["base"]["sha"] != r.get("base"):
-            raise RuntimeError("Target changed during validation; rerun for the new base")
         if p["base"]["ref"] != r["target"] or p["base"]["repo"]["full_name"].lower() != r["repo"].lower() or p["head"]["repo"]["full_name"].lower() != r["repo"].lower() or p["head"]["ref"] != r.get("branch") or p["head"]["sha"] != r.get("proposal"):
             raise RuntimeError("PR identity/head changed; rerun before publishing")
+        # PR base.sha can retain its creation-time value after the base advances.
+        base = api(f"repos/{r['repo']}/git/ref/heads/{r['target']}")
+        if base["object"]["sha"] != r.get("base"):
+            raise RuntimeError("Target changed during validation; rerun for the new base")
         upsert_comment(r["repo"], r["pr"], body)
 
 
