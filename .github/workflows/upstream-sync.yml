@@ -24,10 +24,13 @@ jobs:
     outputs:
       base_sha: ${{ steps.sync.outputs.base_sha }}
       head_sha: ${{ steps.sync.outputs.head_sha }}
+      report: ${{ steps.sync.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Propose upstream main
         id: sync
         env:
@@ -36,6 +39,9 @@ jobs:
           UPSTREAM_REPO: mturilin/airbender
           TARGET_BRANCH: fix/canonical-readonly-pr-delivery
         run: bash .github/scripts/upstream-sync.sh
+      - name: Summarize control-plane setup failure
+        if: failure() && steps.sync.outputs.report == ''
+        run: echo 'Proposal control plane failed before emitting evidence. Inspect the first failed checkout/setup step; no PR can safely be identified.' >> "$GITHUB_STEP_SUMMARY"
 
   validate:
     needs: propose
@@ -44,28 +50,95 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    outputs:
+      stage: ${{ steps.result.outputs.stage }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           ref: ${{ needs.propose.outputs.base_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Check proposed merge without updating any branch
+      - name: Fetch exact proposed SHA
+        id: fetch
         env:
-          UPSTREAM_SHA: ${{ needs.propose.outputs.head_sha }}
+          PROPOSED_SHA: ${{ needs.propose.outputs.head_sha }}
         run: |
-          git fetch --no-tags origin "$UPSTREAM_SHA"
+          [[ "$PROPOSED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags origin "$PROPOSED_SHA"
+      - name: Check proposed merge without updating any branch
+        id: merge
+        env:
+          PROPOSED_SHA: ${{ needs.propose.outputs.head_sha }}
+        run: |
           git -c user.name='Upstream sync validation' -c user.email='sync@users.noreply.github.com' \
-            merge --no-commit --no-ff "$UPSTREAM_SHA"
+            merge --no-commit --no-ff "$PROPOSED_SHA"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        id: node
         with:
           node-version: '24'
       - run: npm ci
+        id: dependencies
       - run: npx --no-install tsc --noEmit
+        id: typescript
       - run: npm test
+        id: tests
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        id: go
         with:
           go-version-file: bend/go.mod
           cache: false
       - run: go test ./...
+        id: go-tests
         working-directory: bend
+      - name: Record first failed validation stage
+        id: result
+        if: always()
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          steps = json.loads(os.environ['STEPS_JSON'])
+          stage = next((name for name in ('checkout', 'fetch', 'merge', 'node', 'dependencies', 'typescript', 'tests', 'go', 'go-tests') if steps.get(name, {}).get('outcome') == 'failure'), 'passed')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('stage=' + stage + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('Validation first failed stage: **' + stage + '**. A failing step remains failed.\n')
+          PY
+
+  native-arm:
+    needs: [propose, validate]
+    if: needs.validate.result == 'success' && needs.propose.outputs.head_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/native-arm-smoke.yml
+    with:
+      source_ref: ${{ needs.propose.outputs.base_sha }}
+      merge_ref: ${{ needs.propose.outputs.head_sha }}
+
+  status:
+    needs: [propose, validate, native-arm]
+    if: always() && github.repository == 'arbitraged-life/airbender' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Only trusted default-branch code executes with the comment-write token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Publish stable status and actionable summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: arbitraged-life/airbender
+          UPSTREAM_REPO: mturilin/airbender
+          TARGET_BRANCH: fix/canonical-readonly-pr-delivery
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/upstream_sync.py publish
+      - name: Summarize status delivery failure
+        if: failure()
+        run: echo 'Status delivery failed. Inspect this job and the proposal/validation summaries above; no failed check was converted to success.' >> "$GITHUB_STEP_SUMMARY"

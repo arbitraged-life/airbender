@@ -268,19 +268,40 @@ checks `mturilin/airbender`'s `main` daily at 07:37 UTC and proposes updates to
 to check sooner. The workflow lives on the fork's default `main`; that branch hosts
 automation, not the maintained plugin.
 
-Only one sync PR stays open at a time. Its immutable upstream snapshot is never
-force-pushed; close it to decline that revision, or reopen it to reconsider.
-A later upstream revision can produce another proposal. The workflow validates
-the proposed merge using TypeScript, Node tests, and Go tests in a read-only job.
-Conflicts fail that job without changing the customized branch. Follow the Actions
-run linked in the PR body for validation: token-created PRs do not trigger ordinary
-PR workflows. Manual reruns validate the open proposal against the current target.
+Only one same-fork sync PR stays open at a time. Its actual immutable head may
+be a manually reconciled merge, not raw upstream `main`; it is never force-pushed.
+Close a proposal to decline that revision, or reopen it to reconsider. A later
+upstream revision can produce another proposal once no sync PR remains open.
 
-Review and merge sync PRs yourself. Nothing approves, merges, tags, releases,
-or updates installed plugins automatically. GitHub Actions must be enabled with
-permission to create PRs; the job requests only contents and PR write access.
-GitHub may disable scheduled workflows after 60 days of inactivity in a public
-repository; re-enable this workflow in Actions if that happens.
+Every run records the current target/base SHA, latest upstream SHA, actual proposal
+SHA, comparisons, ancestry/commit lag, and the first failed stage in the Actions
+summary—even when a push or PR creation fails. Existing proposals are checked
+against the current target without rewriting their head. A single marked bot status
+comment on the PR is updated only when evidence changes, including recovery; a new
+run URL alone does not trigger an edit. Token-created PRs do not trigger ordinary
+PR workflows, so this workflow performs TypeScript, Node, and Go validation in a
+separate read-only job, then calls the native ARM smoke workflow with the exact base
+and proposed merge SHAs. Merge conflicts or language failures remain failed checks.
+Only trusted default-branch code runs with branch/PR-write permissions.
+
+Workflow differences are evidence, not a speculative push ban: normal new-branch
+pushes are attempted, and GitHub's actual workflow-file refusal is classified.
+If refused, review the recorded comparisons and exact proposal locally, then use
+your normal human-authorized workflow permissions to push that immutable SHA to
+the recorded sync branch and open its PR against
+`fix/canonical-readonly-pr-delivery`. Alternatively, prepare a manually reviewed
+reconciliation PR. Do not expand the automation token's permissions or bypass a
+failing check. Rerun **Scheduled upstream sync** on default `main` afterward to
+record recovery.
+
+Control-plane regression checks (local temporary Git repositories, no network or
+credentials): `python3 -m unittest discover -s .github/scripts -p 'test_upstream_sync.py'`.
+They cover differing fork CI, actual workflow refusals, no-PR failures, reconciliation
+heads, stale ancestry, stable comments, and successful recovery. Review and merge
+sync PRs yourself; nothing approves, merges, tags, releases, or updates installed
+plugins automatically. GitHub Actions must allow PR creation. GitHub may disable
+scheduled workflows after 60 days of inactivity in a public repository; re-enable
+this workflow in Actions if that happens.
 
 ## Licence
 
