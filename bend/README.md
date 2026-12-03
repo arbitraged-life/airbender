@@ -66,6 +66,39 @@ release workflow tests bend and builds four CGO-free binaries:
 `bend-darwin-arm64`, each with a `.sha256` file. The tab's installer never
 selects "latest" and never replaces a binary before its checksum is verified.
 
+The **Native ARM bend smoke** workflow builds that same stripped, CGO-free
+binary on hosted `ubuntu-24.04-arm` (`linux/arm64`) and `macos-15`
+(`darwin/arm64`, Apple silicon). It checks the host process, Go toolchain
+and executable architecture before running the actual JSON version, list
+and show commands against a disposable offline tracker. A queued edit must
+be shown without delivery; the entire fixture, including Git internals and
+ignored/untracked files, must remain unchanged. No real tracker, token,
+release download or publication is involved.
+
+Relevant pull requests to `main` and `fix/canonical-readonly-pr-delivery`
+exercise both runners, including changes to the workflow or helper itself.
+The scheduled sync reuses it for a trial merge, since a pull request opened
+with `GITHUB_TOKEN` does not start another pull-request workflow. Manual
+dispatch defaults `source_ref` to `fix/canonical-readonly-pr-delivery`:
+the default branch's upstream source is not the maintained implementation.
+
+On an Apple silicon Mac with native Go 1.24 or newer, Python 3 and Git:
+
+```sh
+python3 .github/scripts/native-arm-smoke.py --target darwin/arm64
+```
+
+Run that command from the repository root. It builds from local source with
+the release flags and uses temporary build caches and tracker state only.
+The helper downloads no tools or modules; the hosted workflow pins its Go
+patch version. Fixture issue data is fixed; only the cache-freshness timestamp
+uses the start of the smoke run. To check the snapshot and binary-header
+guards independently:
+
+```sh
+python3 -B -m unittest discover -s .github/scripts -p test_native_arm_smoke.py
+```
+
 This file is the long form; the repository's [README](../README.md) has the
 short one.
 
